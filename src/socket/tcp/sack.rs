@@ -55,17 +55,20 @@ impl Default for SackScoreboard {
 impl SackScoreboard {
     /// Empty the scoreboard completely.
     pub(super) fn clear(&mut self) {
-        todo!()
+        *self = Self::default();
     }
 
     /// Drop SACK knowledge but keep an outstanding `recovery_point`.
     pub(super) fn clear_sack_knowledge(&mut self) {
-        todo!()
+        self.holes = [None; MAX_HOLES];
+        self.high_sacked = None;
+        self.unknown_above = None;
+        self.high_rxt = None;
     }
 
     /// Clear the overflow marker once `snd_una` has reached it.
     pub(super) fn clear_unknown_above(&mut self) {
-        todo!()
+        self.unknown_above = None;
     }
 
     /// Incremental RFC 6675 `Update()`. Returns true when new SACK information
@@ -76,12 +79,232 @@ impl SackScoreboard {
         snd_nxt: TcpSeqNumber,
         sack: &[Option<(u32, u32)>; 3],
     ) -> bool {
-        todo!()
+        // Worst-case working set: MAX_HOLES retained + 1 step (2b) insert +
+        // 3 step (4) carve splits = MAX_HOLES + 4.
+        const SCRATCH: usize = MAX_HOLES + 4;
+        let mut work: [Option<Hole>; SCRATCH] = [None; SCRATCH];
+        let mut len = 0usize;
+
+        // (1) Drop holes fully below snd_una, clip any hole straddling it.
+        // (2) Clip the top of every hole at snd_nxt.
+        for slot in self.holes.iter() {
+            let Some(mut h) = *slot else { continue };
+            if h.end <= snd_una {
+                continue;
+            }
+            if h.start < snd_una {
+                h.start = snd_una;
+            }
+            if h.end > snd_nxt {
+                h.end = snd_nxt;
+            }
+            if h.start < h.end {
+                work[len] = Some(h);
+                len += 1;
+            }
+        }
+
+        // (2b) Establish or extend the hole set, never re-seed while SACK
+        // knowledge is retained. The extend/insert starts at
+        // max(high_sacked, snd_una) and does nothing unless start < snd_nxt
+        // (B4 clamp and B6 empty-extend guard).
+        if snd_una < snd_nxt {
+            match self.high_sacked {
+                None => {
+                    // The hole set becomes the single hole [snd_una, snd_nxt).
+                    work[0] = Some(Hole {
+                        start: snd_una,
+                        end: snd_nxt,
+                    });
+                    len = 1;
+                }
+                Some(hs) => {
+                    let start = hs.max(snd_una);
+                    if start < snd_nxt {
+                        let mut merged = Hole {
+                            start,
+                            end: snd_nxt,
+                        };
+                        let mut write = 0usize;
+                        for i in 0..len {
+                            let h = work[i].unwrap();
+                            if h.end < merged.start || h.start > merged.end {
+                                work[write] = Some(h);
+                                write += 1;
+                            } else {
+                                merged.start = merged.start.min(h.start);
+                                merged.end = merged.end.max(h.end);
+                            }
+                        }
+                        len = write;
+                        work[len] = Some(merged);
+                        len += 1;
+                    }
+                }
+            }
+        }
+        sort_work(&mut work[..len]);
+
+        // (3) Reject malformed blocks in SeqNumber ordering (zero-length or
+        // wrapping span >= 2^31) before range arithmetic, then clip the rest
+        // to [snd_una, snd_nxt).
+        let mut blocks = [(snd_una, snd_una); 3];
+        let mut nblocks = 0usize;
+        for slot in sack.iter() {
+            let Some((left, right)) = *slot else { continue };
+            let l = TcpSeqNumber(left as i32);
+            let r = TcpSeqNumber(right as i32);
+            if r <= l {
+                continue;
+            }
+            let cl = l.max(snd_una);
+            let cr = r.min(snd_nxt);
+            if cl < cr {
+                blocks[nblocks] = (cl, cr);
+                nblocks += 1;
+            }
+        }
+
+        // (4) Carve this ACK's SACKed blocks out of the hole set.
+        let mut new_info = false;
+        for &(bl, br) in blocks.iter().take(nblocks) {
+            if work[..len]
+                .iter()
+                .flatten()
+                .any(|h| h.start < br && bl < h.end)
+            {
+                new_info = true;
+            }
+            let src = work;
+            let mut write = 0usize;
+            for slot in src.iter().take(len) {
+                let h = slot.unwrap();
+                if h.end <= bl || h.start >= br {
+                    work[write] = Some(h);
+                    write += 1;
+                } else {
+                    if h.start < bl {
+                        work[write] = Some(Hole {
+                            start: h.start,
+                            end: bl,
+                        });
+                        write += 1;
+                    }
+                    if br < h.end {
+                        work[write] = Some(Hole { start: br, end: h.end });
+                        write += 1;
+                    }
+                }
+            }
+            len = write;
+        }
+        sort_work(&mut work[..len]);
+
+        // (5) Coalesce overlapping and adjacent holes.
+        let mut write = 0usize;
+        for i in 0..len {
+            let h = work[i].unwrap();
+            if write > 0 {
+                let prev = work[write - 1].unwrap();
+                if prev.end >= h.start {
+                    work[write - 1] = Some(Hole {
+                        start: prev.start,
+                        end: prev.end.max(h.end),
+                    });
+                    continue;
+                }
+            }
+            work[write] = Some(h);
+            write += 1;
+        }
+        len = write;
+
+        // (7) Retention: keep the earliest MAX_HOLES holes by start, drop the
+        // highest, lower unknown_above on every drop (a lower bound, not
+        // monotone), and keep [unknown_above, snd_nxt) inside a hole.
+        if len > MAX_HOLES {
+            for i in MAX_HOLES..len {
+                let start = work[i].unwrap().start;
+                self.unknown_above = Some(match self.unknown_above {
+                    Some(u) => u.min(start),
+                    None => start,
+                });
+            }
+            len = MAX_HOLES;
+            let last = work[len - 1].unwrap();
+            if last.end < snd_nxt {
+                self.unknown_above = Some(match self.unknown_above {
+                    Some(u) => u.min(last.end),
+                    None => last.end,
+                });
+                work[len - 1] = Some(Hole {
+                    start: last.start,
+                    end: snd_nxt,
+                });
+            }
+        }
+
+        self.holes = [None; MAX_HOLES];
+        for (i, slot) in work.iter().take(len).enumerate() {
+            self.holes[i] = *slot;
+        }
+
+        // (6) Recompute high_sacked: the greatest exclusive right edge of a
+        // maximal non-empty SACKed run in [snd_una, snd_nxt) (a gap between
+        // holes, or between snd_una/snd_nxt and a hole) lying entirely below
+        // unknown_above, ignoring empty runs; None when none exists.
+        self.high_sacked = self.compute_high_sacked(snd_una, snd_nxt);
+
+        debug_assert!({
+            self.check_invariants(snd_una, snd_nxt);
+            true
+        });
+
+        new_info
     }
 
     /// RFC 6675 `IsLost(seq)` with DupThresh = 3.
+    ///
+    /// The byte and discontiguous inputs are computed over (seq, high_sacked)
+    /// from the retained holes only (no window bounds are stored): the bytes
+    /// SACKed above seq are the length of [seq + 1, high_sacked) minus the
+    /// retained hole octets clipped to that interval, and the discontiguous
+    /// count is the number of maximal SACKed runs (gaps between holes) in it.
     pub(super) fn is_lost(&self, seq: TcpSeqNumber, smss: usize) -> bool {
-        todo!()
+        let Some(ceiling) = self.high_sacked else {
+            return false;
+        };
+        if seq >= ceiling {
+            return false;
+        }
+        // Octets with sequence numbers strictly greater than `seq`.
+        let start = seq + 1;
+        if start >= ceiling {
+            return false;
+        }
+        let mut cursor = start;
+        let mut sacked_octets = 0usize;
+        let mut runs = 0usize;
+        for slot in self.holes.iter() {
+            let Some(h) = *slot else { break };
+            let hs = h.start.max(start);
+            let he = h.end.min(ceiling);
+            if hs >= he {
+                continue;
+            }
+            if cursor < hs {
+                runs += 1;
+                sacked_octets += hs - cursor;
+            }
+            if cursor < he {
+                cursor = he;
+            }
+        }
+        if cursor < ceiling {
+            runs += 1;
+            sacked_octets += ceiling - cursor;
+        }
+        runs >= DUP_THRESH || sacked_octets > (DUP_THRESH - 1) * smss
     }
 
     /// RFC 6675 `NextSeg()` rule (1) only.
@@ -90,79 +313,248 @@ impl SackScoreboard {
     /// only when `S2 > high_rxt` (when `high_rxt` is `Some`), `S2 < high_sacked`,
     /// when `unknown_above` is `Some(u)`, `S2 < u`, and `is_lost(S2, smss)`.
     pub(super) fn next_seg(&self, smss: usize) -> Option<(TcpSeqNumber, usize)> {
-        todo!()
+        let high_sacked = self.high_sacked?;
+        for slot in self.holes.iter() {
+            let Some(h) = *slot else { break };
+            if let Some(high_rxt) = self.high_rxt
+                && h.start <= high_rxt
+            {
+                continue;
+            }
+            if h.start >= high_sacked {
+                continue;
+            }
+            if let Some(u) = self.unknown_above
+                && h.start >= u
+            {
+                continue;
+            }
+            if self.is_lost(h.start, smss) {
+                let len = smss.min(h.end - h.start);
+                return Some((h.start, len));
+            }
+        }
+        None
     }
 
     /// Record a retransmitted segment; advances `high_rxt` to `seq + len`.
     pub(super) fn mark_retransmitted(&mut self, seq: TcpSeqNumber, len: usize) {
-        todo!()
+        let end = seq + len;
+        self.high_rxt = Some(match self.high_rxt {
+            Some(h) => h.max(end),
+            None => end,
+        });
     }
 
     /// Enter an RFC 6675 recovery phase at `recovery_point`.
     pub(super) fn enter_recovery(&mut self, recovery_point: TcpSeqNumber) {
-        todo!()
+        self.recovery_point = Some(recovery_point);
+        self.recovery_active = true;
+        self.high_rxt = None;
     }
 
     /// Leave the recovery phase and clear `recovery_point`.
     pub(super) fn exit_recovery(&mut self) {
-        todo!()
+        self.recovery_active = false;
+        self.recovery_point = None;
+        self.high_rxt = None;
     }
 
     /// True while an RFC 6675 recovery phase is active.
     pub(super) fn in_recovery(&self) -> bool {
-        todo!()
+        self.recovery_active
     }
 
     /// Current `RecoveryPoint`, retained across an RTO until released.
     pub(super) fn recovery_point(&self) -> Option<TcpSeqNumber> {
-        todo!()
+        self.recovery_point
     }
 
     /// RFC 6675 section 5.1 guard: no new recovery phase until `snd_una`
     /// reaches a retained `recovery_point`.
     pub(super) fn may_enter_recovery(&self, snd_una: TcpSeqNumber) -> bool {
-        todo!()
+        match self.recovery_point {
+            Some(point) => !(snd_una < point),
+            None => true,
+        }
     }
 
     /// Clear a retained `recovery_point` once `snd_una` reaches it while no
     /// recovery phase is active.
     pub(super) fn release_if_elapsed(&mut self, snd_una: TcpSeqNumber) {
-        todo!()
+        if !self.recovery_active
+            && let Some(point) = self.recovery_point
+            && snd_una >= point
+        {
+            self.recovery_point = None;
+            self.high_rxt = None;
+        }
     }
 
     /// RFC 6675 section 5.1: an RTO terminates recovery and retains the point.
     pub(super) fn terminate_on_rto(&mut self, snd_nxt: TcpSeqNumber) {
-        todo!()
+        self.recovery_point = Some(snd_nxt);
+        self.recovery_active = false;
+        self.high_rxt = None;
     }
 
     /// Return the first unsacked octet at or after `from`, bounded by `limit`.
     pub(super) fn next_unsacked(&self, from: TcpSeqNumber, limit: TcpSeqNumber) -> TcpSeqNumber {
-        todo!()
+        if from >= limit {
+            return limit;
+        }
+        if self.high_sacked.is_none() {
+            return from;
+        }
+        for slot in self.holes.iter() {
+            let Some(h) = *slot else { break };
+            if h.end <= from {
+                continue;
+            }
+            if h.start >= limit {
+                break;
+            }
+            if h.start <= from {
+                return from;
+            }
+            return h.start.min(limit);
+        }
+        limit
     }
 
     /// Overflow marker accessor.
     pub(super) fn unknown_above(&self) -> Option<TcpSeqNumber> {
-        todo!()
+        self.unknown_above
     }
 
     /// Exclusive right edge of the highest retained SACKed run.
     pub(super) fn high_sacked(&self) -> Option<TcpSeqNumber> {
-        todo!()
+        self.high_sacked
     }
 
     /// True when no SACK knowledge is retained.
     pub(super) fn is_empty(&self) -> bool {
-        todo!()
+        self.high_sacked.is_none()
     }
 
     /// Debug/test-only invariant check I1-I6 against the caller's window.
     pub(super) fn check_invariants(&self, snd_una: TcpSeqNumber, snd_nxt: TcpSeqNumber) {
-        todo!()
+        let mut prev_end: Option<TcpSeqNumber> = None;
+        let mut seen_none = false;
+        let mut count = 0usize;
+        for slot in self.holes.iter() {
+            match slot {
+                Some(h) => {
+                    assert!(!seen_none, "holes must be packed at the front");
+                    assert!(snd_una <= h.start, "I1: hole start below snd_una");
+                    assert!(h.start < h.end, "I3: hole must be non-empty");
+                    assert!(h.end <= snd_nxt, "I1: hole end above snd_nxt");
+                    if let Some(pe) = prev_end {
+                        assert!(
+                            pe < h.start,
+                            "I1/I3: holes must be disjoint, ordered, and coalesced"
+                        );
+                    }
+                    prev_end = Some(h.end);
+                    count += 1;
+                }
+                None => seen_none = true,
+            }
+        }
+        assert!(count <= MAX_HOLES);
+        if let Some(hs) = self.high_sacked {
+            assert!(hs <= snd_nxt, "I4: high_sacked above snd_nxt");
+        }
+        if let Some(u) = self.unknown_above {
+            assert!(
+                snd_una <= u && u <= snd_nxt,
+                "unknown_above outside the window"
+            );
+            if u < snd_nxt {
+                let top = self.holes.iter().rev().find_map(|slot| *slot);
+                let top = top.expect("uncertain region requires a covering hole");
+                assert!(
+                    top.start <= u && top.end == snd_nxt,
+                    "I6: unknown region not covered by the top hole"
+                );
+            }
+        }
+        let computed = if self.high_sacked.is_none() && count == 0 {
+            None
+        } else {
+            self.compute_high_sacked(snd_una, snd_nxt)
+        };
+        assert_eq!(
+            self.high_sacked, computed,
+            "high_sacked is out of sync with the hole set"
+        );
     }
 
     /// Test/introspection seam: the hole containing `seq`, if any.
     pub(super) fn hole_at(&self, seq: TcpSeqNumber) -> Option<Hole> {
-        todo!()
+        for slot in self.holes.iter() {
+            let h = (*slot)?;
+            if seq < h.start {
+                return None;
+            }
+            if seq < h.end {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    fn gap_below_marker(&self, gap_end: TcpSeqNumber) -> bool {
+        match self.unknown_above {
+            Some(u) => gap_end <= u,
+            None => true,
+        }
+    }
+
+    fn compute_high_sacked(
+        &self,
+        snd_una: TcpSeqNumber,
+        snd_nxt: TcpSeqNumber,
+    ) -> Option<TcpSeqNumber> {
+        let mut best: Option<TcpSeqNumber> = None;
+        let mut cursor = snd_una;
+        for slot in self.holes.iter() {
+            let Some(h) = *slot else { break };
+            if cursor < h.start {
+                let gap_end = h.start;
+                if self.gap_below_marker(gap_end) {
+                    best = Some(match best {
+                        Some(b) => b.max(gap_end),
+                        None => gap_end,
+                    });
+                }
+            }
+            if h.end > cursor {
+                cursor = h.end;
+            }
+        }
+        if cursor < snd_nxt {
+            let gap_end = snd_nxt;
+            if self.gap_below_marker(gap_end) {
+                best = Some(match best {
+                    Some(b) => b.max(gap_end),
+                    None => gap_end,
+                });
+            }
+        }
+        best
+    }
+}
+
+fn sort_work(work: &mut [Option<Hole>]) {
+    for i in 1..work.len() {
+        let key = work[i].unwrap();
+        let mut j = i;
+        while j > 0 && work[j - 1].unwrap().start > key.start {
+            work[j] = work[j - 1];
+            j -= 1;
+        }
+        work[j] = Some(key);
     }
 }
 
@@ -176,7 +568,42 @@ pub(super) fn select_rto_segment(
     buf_len: usize,
     fin_outstanding: bool,
 ) -> Option<(TcpSeqNumber, usize)> {
-    None
+    let mut start = cursor.max(una);
+    if start < una || start >= frontier {
+        start = una;
+    }
+
+    // FIN-only: select the FIN octet before the buffer guard.
+    if buf_len == 0 && fin_outstanding {
+        return Some((una, 0));
+    }
+
+    let mut seq = scoreboard.next_unsacked(start, frontier);
+    if seq >= frontier {
+        seq = scoreboard.next_unsacked(una, frontier);
+    }
+    if seq < una || seq >= frontier {
+        return None;
+    }
+    let off = seq - una;
+    if off >= buf_len {
+        if fin_outstanding {
+            return Some((una + buf_len, 0));
+        }
+        return None;
+    }
+    let run_end = match scoreboard.high_sacked() {
+        None => frontier,
+        Some(_) => match scoreboard.hole_at(seq) {
+            Some(h) => h.end.min(frontier),
+            None => frontier,
+        },
+    };
+    let len = smss
+        .min(frontier - seq)
+        .min(buf_len - off)
+        .min(run_end - seq);
+    Some((seq, len))
 }
 
 #[cfg(test)]
@@ -970,6 +1397,7 @@ mod test {
         assert_eq!(core::mem::size_of::<Option<Hole>>(), 12);
         assert_eq!(core::mem::size_of::<[Option<Hole>; MAX_HOLES]>(), 96);
         let size = core::mem::size_of::<SackScoreboard>();
+        println!("size_of::<SackScoreboard>() = {size}");
         assert!((96..=192).contains(&size), "SackScoreboard is {size} bytes");
         assert_eq!(SackScoreboard::default().high_sacked(), None);
     }
