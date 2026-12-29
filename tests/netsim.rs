@@ -12,7 +12,10 @@ use smoltcp::phy::Tracer;
 use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
+    IpProtocol, Ipv4Packet, TcpPacket,
+};
 
 const BYTES: usize = 10 * 1024 * 1024;
 
@@ -50,6 +53,7 @@ fn netsim() {
                 buffer,
                 bandwidth: u64::MAX,
                 capacity: usize::MAX,
+                max_events: None,
             });
 
             write!(&mut s, " {:9.2}", result.throughput).unwrap();
@@ -111,6 +115,7 @@ fn netsim_multiflow() {
             buffer,
             bandwidth,
             capacity: queue,
+            max_events: None,
         };
 
         let result = run_test(test_spec);
@@ -142,6 +147,102 @@ fn netsim_multiflow() {
     insta::assert_snapshot!(s);
 }
 
+#[test]
+fn netsim_lossy_duplicate_ratio() {
+    setup_logging();
+
+    // Red baseline ratios measured on the unmodified v0.14.0 base in Step 2b
+    // (see .pi/evidence/smoltcp-retransmit/netsim-red-baseline.txt), rounded up.
+    const RED_BASELINE_RATIO: [f64; 3] = [0.2154, 0.2991, 0.2184];
+    let seeds = [(0u64, 1u64), (2, 3), (4, 5)];
+    let mut worst = 0.0f64;
+    for (idx, &(seed_a_to_b, seed_b_to_a)) in seeds.iter().enumerate() {
+        let result = run_test(TestSpec {
+            flows: vec![FlowSpec {
+                rtt: Box::new(|_| Duration::from_millis(100)),
+                loss: 0.05,
+                bytes: 1 << 20,
+                seed_a_to_b,
+                seed_b_to_a,
+            }],
+            buffer: 64 * 1024,
+            bandwidth: u64::MAX,
+            capacity: usize::MAX,
+            max_events: None,
+        });
+        let data = result.b_to_a;
+        let ratio = data.duplicate_octets as f64 / data.tx_payload_octets.max(1) as f64;
+        println!(
+            "netsim_lossy_duplicate_ratio seed_a_to_b={seed_a_to_b} seed_b_to_a={seed_b_to_a} \
+             b_to_a_tx={} b_to_a_unique={} b_to_a_dup={} ratio={ratio:.6} \
+             a_to_b_tx={} a_to_b_unique={} a_to_b_dup={}",
+            data.tx_payload_octets,
+            data.unique_payload_octets,
+            data.duplicate_octets,
+            result.a_to_b.tx_payload_octets,
+            result.a_to_b.unique_payload_octets,
+            result.a_to_b.duplicate_octets,
+        );
+        assert!(
+            ratio <= 0.10,
+            "duplicate payload ratio {ratio:.4} exceeds 10% for seed ({seed_a_to_b}, {seed_b_to_a})"
+        );
+        assert!(
+            ratio < RED_BASELINE_RATIO[idx],
+            "duplicate payload ratio {ratio:.6} is not below the red baseline {} for seed ({seed_a_to_b}, {seed_b_to_a})",
+            RED_BASELINE_RATIO[idx]
+        );
+        worst = worst.max(ratio);
+    }
+    println!("netsim_lossy_duplicate_ratio worst={worst:.6}");
+    assert!(worst <= 0.10);
+}
+
+#[test]
+fn netsim_clean_link_no_duplicates() {
+    setup_logging();
+
+    let result = run_test(TestSpec {
+        flows: vec![FlowSpec {
+            rtt: Box::new(|_| Duration::from_millis(100)),
+            loss: 0.0,
+            bytes: 1 << 20,
+            seed_a_to_b: 0,
+            seed_b_to_a: 1,
+        }],
+        buffer: 64 * 1024,
+        bandwidth: u64::MAX,
+        capacity: usize::MAX,
+        max_events: None,
+    });
+    println!(
+        "netsim_clean_link_no_duplicates throughput={:.2} b_to_a_tx={} b_to_a_unique={} b_to_a_dup={} \
+         a_to_b_tx={} a_to_b_unique={} a_to_b_dup={}",
+        result.throughput,
+        result.b_to_a.tx_payload_octets,
+        result.b_to_a.unique_payload_octets,
+        result.b_to_a.duplicate_octets,
+        result.a_to_b.tx_payload_octets,
+        result.a_to_b.unique_payload_octets,
+        result.a_to_b.duplicate_octets,
+    );
+    assert_eq!(result.b_to_a.duplicate_octets, 0);
+    assert_eq!(result.a_to_b.duplicate_octets, 0);
+    assert_eq!(
+        result.b_to_a.unique_payload_octets,
+        result.b_to_a.tx_payload_octets
+    );
+    // Clean-link base throughput measured on the unmodified v0.14.0 base in
+    // Step 2b (see netsim-red-baseline.txt).
+    const CLEAN_LINK_THROUGHPUT_BASE: f64 = 595917.84;
+    assert!(
+        (result.throughput - CLEAN_LINK_THROUGHPUT_BASE).abs() <= 0.20 * CLEAN_LINK_THROUGHPUT_BASE,
+        "clean-link throughput {:.2} is more than 20% away from base {:.2}",
+        result.throughput,
+        CLEAN_LINK_THROUGHPUT_BASE
+    );
+}
+
 /// Per-flow workload spec. One per flow.
 struct FlowSpec {
     /// Called once per side when constructing the flow, with each side's seeded RNG.
@@ -167,6 +268,8 @@ struct TestSpec {
     bandwidth: u64,
     /// Shared drop-tail bottleneck buffer in bytes. Use `usize::MAX` for effectively unlimited.
     capacity: usize,
+    /// Stop the event loop after this many iterations (bounded red-run guard).
+    max_events: Option<u64>,
 }
 
 struct Side {
@@ -198,12 +301,17 @@ struct Flow {
 fn run_test(case: TestSpec) -> TestResult {
     assert!(case.flows.len() < 256, "too many flows");
 
+    let max_events = case.max_events;
+    let mut events: u64 = 0;
     let mut time = Instant::ZERO;
 
     let bottleneck_a_to_b = Rc::new(RefCell::new(Bottleneck::new(case.bandwidth, case.capacity)));
     let bottleneck_b_to_a = Rc::new(RefCell::new(Bottleneck::new(case.bandwidth, case.capacity)));
 
-    let mut flows: Vec<Flow> = Vec::with_capacity(case.flows.len());
+    let num_flows = case.flows.len();
+    let mut wires_a_to_b: Vec<Rc<RefCell<Wire>>> = Vec::with_capacity(num_flows);
+    let mut wires_b_to_a: Vec<Rc<RefCell<Wire>>> = Vec::with_capacity(num_flows);
+    let mut flows: Vec<Flow> = Vec::with_capacity(num_flows);
     for (i, spec) in case.flows.into_iter().enumerate() {
         let mac_a = HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, i as u8, 0x01]));
         let mac_b = HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, i as u8, 0x02]));
@@ -229,6 +337,8 @@ fn run_test(case: TestSpec) -> TestResult {
             spec.loss,
             rng_b_to_a,
         )));
+        wires_a_to_b.push(Rc::clone(&wire_a_to_b));
+        wires_b_to_a.push(Rc::clone(&wire_b_to_a));
 
         let device_a = QueueDevice::new(
             Rc::clone(&bottleneck_a_to_b),
@@ -292,6 +402,12 @@ fn run_test(case: TestSpec) -> TestResult {
     }
 
     while flows.iter().any(|f| f.received < f.target) {
+        if let Some(max) = max_events
+            && events >= max
+        {
+            break;
+        }
+        events += 1;
         *CLOCK.lock().unwrap() = (time, ' ');
         log::info!("loop");
 
@@ -374,12 +490,29 @@ fn run_test(case: TestSpec) -> TestResult {
         0.0
     };
 
+    let mut a_to_b = DirectionStats::default();
+    for wire in &wires_a_to_b {
+        let stats = wire.borrow().stats();
+        a_to_b.tx_payload_octets += stats.tx_payload_octets;
+        a_to_b.duplicate_octets += stats.duplicate_octets;
+        a_to_b.unique_payload_octets += stats.unique_payload_octets;
+    }
+    let mut b_to_a = DirectionStats::default();
+    for wire in &wires_b_to_a {
+        let stats = wire.borrow().stats();
+        b_to_a.tx_payload_octets += stats.tx_payload_octets;
+        b_to_a.duplicate_octets += stats.duplicate_octets;
+        b_to_a.unique_payload_octets += stats.unique_payload_octets;
+    }
+
     TestResult {
         throughput,
         min_throughput,
         max_throughput,
         fairness,
         tail_drop_rate,
+        a_to_b,
+        b_to_a,
     }
 }
 
@@ -398,6 +531,21 @@ struct TestResult {
     fairness: f64,
     /// Fraction of pushed packets that were dropped by the drop-tail bottleneck buffer.
     tail_drop_rate: f64,
+    /// Payload statistics for the A->B direction (A is the listener).
+    a_to_b: DirectionStats,
+    /// Payload statistics for the B->A direction (B sends the data).
+    b_to_a: DirectionStats,
+}
+
+/// TCP payload statistics for one direction of the simulated link.
+#[derive(Debug, Clone, Copy, Default)]
+struct DirectionStats {
+    /// Total TCP payload octets emitted.
+    tx_payload_octets: u64,
+    /// Re-emitted payload octets overlapping previously emitted sequence ranges.
+    duplicate_octets: u64,
+    /// Payload octets emitted for the first time: `tx_payload_octets - duplicate_octets`.
+    unique_payload_octets: u64,
 }
 
 struct Packet {
@@ -478,6 +626,14 @@ struct Wire {
     loss: f64,
     rng: ChaCha20Rng,
     next_id: u64,
+    /// First payload sequence number seen in this direction, for range math.
+    stats_base_seq: Option<u32>,
+    /// Total TCP payload octets emitted in this direction.
+    payload_octets: u64,
+    /// Re-emitted payload octets overlapping previously emitted ranges.
+    duplicate_octets: u64,
+    /// Coalesced emitted payload sequence ranges relative to `stats_base_seq`.
+    emitted_ranges: Vec<(i64, i64)>,
 }
 
 impl Wire {
@@ -488,6 +644,52 @@ impl Wire {
             loss,
             rng,
             next_id: 0,
+            stats_base_seq: None,
+            payload_octets: 0,
+            duplicate_octets: 0,
+            emitted_ranges: Vec::new(),
+        }
+    }
+
+    fn record_payload(&mut self, seq: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let base = *self.stats_base_seq.get_or_insert(seq);
+        let start = seq.wrapping_sub(base) as i32 as i64;
+        let end = start + len as i64;
+        self.payload_octets += len as u64;
+
+        let mut overlap = 0i64;
+        for &(rs, re) in &self.emitted_ranges {
+            let lo = start.max(rs);
+            let hi = end.min(re);
+            if lo < hi {
+                overlap += hi - lo;
+            }
+        }
+        self.duplicate_octets += overlap as u64;
+
+        self.emitted_ranges.push((start, end));
+        self.emitted_ranges.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(self.emitted_ranges.len());
+        for &(s, e) in &self.emitted_ranges {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+                continue;
+            }
+            merged.push((s, e));
+        }
+        self.emitted_ranges = merged;
+    }
+
+    fn stats(&self) -> DirectionStats {
+        DirectionStats {
+            tx_payload_octets: self.payload_octets,
+            duplicate_octets: self.duplicate_octets,
+            unique_payload_octets: self.payload_octets.saturating_sub(self.duplicate_octets),
         }
     }
 
@@ -608,6 +810,10 @@ impl phy::TxToken for TxToken<'_> {
         let mut buffer = vec![0; len];
         let result = f(&mut buffer);
 
+        if let Some((seq, payload_len)) = tcp_payload_range(&buffer) {
+            self.wire.borrow_mut().record_payload(seq, payload_len);
+        }
+
         if let Some(tx_done) = self
             .bottleneck
             .borrow_mut()
@@ -618,6 +824,24 @@ impl phy::TxToken for TxToken<'_> {
 
         result
     }
+}
+
+/// Return `(seq, payload_len)` for an IPv4/TCP frame carrying payload.
+fn tcp_payload_range(frame: &[u8]) -> Option<(u32, usize)> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    let payload_len = tcp.payload().len();
+    if payload_len == 0 {
+        return None;
+    }
+    Some((tcp.seq_number().0 as u32, payload_len))
 }
 
 fn setup_logging() {

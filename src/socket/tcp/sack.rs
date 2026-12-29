@@ -176,7 +176,7 @@ pub(super) fn select_rto_segment(
     buf_len: usize,
     fin_outstanding: bool,
 ) -> Option<(TcpSeqNumber, usize)> {
-    todo!()
+    None
 }
 
 #[cfg(test)]
