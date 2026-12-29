@@ -2263,12 +2263,17 @@ impl<'a> Socket<'a> {
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
             if self.flight_size() > 0 {
-                let options_len = if self.tsval_generator.is_some() { 12 } else { 0 };
+                let options_len = if self.tsval_generator.is_some() {
+                    12
+                } else {
+                    0
+                };
                 let smss = self.effective_mss(cx, options_len);
                 let fin_outstanding = matches!(
                     self.state,
                     State::FinWait1 | State::Closing | State::LastAck
-                ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len() + 1;
+                ) && self.remote_last_seq
+                    == self.local_seq_no + self.tx_buffer.len() + 1;
                 let selection = sack::select_rto_segment(
                     self.local_seq_no,
                     self.remote_last_seq,
@@ -2291,6 +2296,41 @@ impl<'a> Socket<'a> {
             } else {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
+        }
+
+        // SACK ingest and RFC 6675 recovery entry/continuation. This runs after
+        // the timer-update and zero-window-probe blocks so a cumulative+SACK ACK
+        // cannot have its FastRetransmit arm clobbered.
+        let options_len = if self.tsval_generator.is_some() {
+            12
+        } else {
+            0
+        };
+        let new_sack = if self.remote_has_sack {
+            self.sack_scoreboard
+                .update(self.local_seq_no, self.remote_last_seq, &repr.sack_ranges)
+        } else {
+            false
+        };
+        if new_sack
+            && !self.sack_scoreboard.in_recovery()
+            && self.sack_scoreboard.may_enter_recovery(self.local_seq_no)
+            && self.remote_win_len != 0
+            && self.flight_size() > 0
+            && self
+                .sack_scoreboard
+                .is_lost(self.local_seq_no, self.effective_mss(cx, options_len))
+        {
+            self.sack_scoreboard.enter_recovery(self.remote_last_seq);
+            self.timer.set_for_fast_retransmit();
+        } else if new_sack
+            && self.sack_scoreboard.in_recovery()
+            && self
+                .sack_scoreboard
+                .next_seg(self.effective_mss(cx, options_len))
+                .is_some()
+        {
+            self.timer.set_for_fast_retransmit();
         }
 
         let payload_len = payload.len();
@@ -2393,7 +2433,8 @@ impl<'a> Socket<'a> {
         let fin_outstanding = matches!(
             self.state,
             State::FinWait1 | State::Closing | State::LastAck
-        ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len() + 1;
+        ) && self.remote_last_seq
+            == self.local_seq_no + self.tx_buffer.len() + 1;
         (self.pending_fast_retransmit && (!self.tx_buffer.is_empty() || fin_outstanding))
             || self.rto_retransmit.is_some()
             || self.sack_retransmit.is_some()
@@ -2610,8 +2651,12 @@ impl<'a> Socket<'a> {
                     // A SYN or SYN|ACK occupies one sequence number before any
                     // data; re-drive it through the recovery emit gate.
                     self.rto_retransmit = Some((self.local_seq_no, 0));
-                } else if !(self.remote_win_len == 0 && !self.tx_buffer.is_empty()) {
-                    let options_len = if self.tsval_generator.is_some() { 12 } else { 0 };
+                } else if self.remote_win_len != 0 || self.tx_buffer.is_empty() {
+                    let options_len = if self.tsval_generator.is_some() {
+                        12
+                    } else {
+                        0
+                    };
                     let smss = self.effective_mss(cx, options_len);
                     let fin_outstanding = matches!(
                         self.state,
@@ -2642,16 +2687,24 @@ impl<'a> Socket<'a> {
                     .inner_mut()
                     .on_loss(cx.now(), in_flight);
 
-                self.pending_fast_retransmit = true;
+                if self.sack_scoreboard.in_recovery() {
+                    let options_len = if self.tsval_generator.is_some() {
+                        12
+                    } else {
+                        0
+                    };
+                    let smss = self.effective_mss(cx, options_len);
+                    self.sack_retransmit = self.sack_scoreboard.next_seg(smss);
+                } else {
+                    self.pending_fast_retransmit = true;
+                }
             }
 
             // Sole owner of the timer for both retransmit branches. This runs
             // before the send decision so the post-emit RTO restart can fire.
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
-                self.timer.set_for_zero_window_probe(
-                    cx.now(),
-                    self.rtte.retransmission_timeout(),
-                );
+                self.timer
+                    .set_for_zero_window_probe(cx.now(), self.rtte.retransmission_timeout());
             } else if self.recovery_pending() {
                 // A recovery emit is owed; idle so the post-emit RTO restart fires.
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
@@ -11041,9 +11094,10 @@ mod test {
 
         // Half 1: connect() calls reset() before assigning the new ISN.
         let mut s = socket();
-        assert!(s
-            .sack_scoreboard
-            .update(LOCAL_SEQ + 1, LOCAL_SEQ + 20, &seed));
+        assert!(
+            s.sack_scoreboard
+                .update(LOCAL_SEQ + 1, LOCAL_SEQ + 20, &seed)
+        );
         assert!(!s.sack_scoreboard.is_empty());
         assert!(s.sack_scoreboard.is_lost(LOCAL_SEQ + 1, 6));
         s.socket
@@ -11055,9 +11109,10 @@ mod test {
 
         // Half 2: the LISTEN-state SYN path does not call reset().
         let mut s = socket_listen();
-        assert!(s
-            .sack_scoreboard
-            .update(LOCAL_SEQ + 1, LOCAL_SEQ + 20, &seed));
+        assert!(
+            s.sack_scoreboard
+                .update(LOCAL_SEQ + 1, LOCAL_SEQ + 20, &seed)
+        );
         assert!(!s.sack_scoreboard.is_empty());
         assert!(s.sack_scoreboard.is_lost(LOCAL_SEQ + 1, 6));
         send!(
@@ -11152,10 +11207,7 @@ mod test {
             payload:    &b"abcdef"[..],
             ..RECV_TEMPL
         }));
-        assert_eq!(
-            s.sack_scoreboard.recovery_point(),
-            Some(LOCAL_SEQ + 13)
-        );
+        assert_eq!(s.sack_scoreboard.recovery_point(), Some(LOCAL_SEQ + 13));
         assert!(s.sack_scoreboard.is_empty());
         recv_nothing!(s, time 1000);
 

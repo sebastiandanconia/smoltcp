@@ -191,7 +191,10 @@ impl SackScoreboard {
                         write += 1;
                     }
                     if br < h.end {
-                        work[write] = Some(Hole { start: br, end: h.end });
+                        work[write] = Some(Hole {
+                            start: br,
+                            end: h.end,
+                        });
                         write += 1;
                     }
                 }
@@ -201,9 +204,10 @@ impl SackScoreboard {
         sort_work(&mut work[..len]);
 
         // (5) Coalesce overlapping and adjacent holes.
+        let src = work;
         let mut write = 0usize;
-        for i in 0..len {
-            let h = work[i].unwrap();
+        for slot in src.iter().take(len) {
+            let h = slot.unwrap();
             if write > 0 {
                 let prev = work[write - 1].unwrap();
                 if prev.end >= h.start {
@@ -223,8 +227,8 @@ impl SackScoreboard {
         // highest, lower unknown_above on every drop (a lower bound, not
         // monotone), and keep [unknown_above, snd_nxt) inside a hole.
         if len > MAX_HOLES {
-            for i in MAX_HOLES..len {
-                let start = work[i].unwrap().start;
+            for slot in work.iter().skip(MAX_HOLES).take(len - MAX_HOLES) {
+                let start = slot.unwrap().start;
                 self.unknown_above = Some(match self.unknown_above {
                     Some(u) => u.min(start),
                     None => start,
@@ -374,7 +378,7 @@ impl SackScoreboard {
     /// reaches a retained `recovery_point`.
     pub(super) fn may_enter_recovery(&self, snd_una: TcpSeqNumber) -> bool {
         match self.recovery_point {
-            Some(point) => !(snd_una < point),
+            Some(point) => snd_una >= point,
             None => true,
         }
     }
@@ -432,7 +436,8 @@ impl SackScoreboard {
         self.high_sacked
     }
 
-    /// True when no SACK knowledge is retained.
+    /// True when no SACK knowledge is retained (test/introspection seam).
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.high_sacked.is_none()
     }
@@ -697,11 +702,7 @@ mod test {
         // runs, then the blocks are clipped to the window (I1).
         let mut sb = SackScoreboard::default();
         let (una, nxt) = (seq(10), seq(50));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(0, 5), sack(45, 60), None]
-        ));
+        assert!(sb.update(una, nxt, &[sack(0, 5), sack(45, 60), None]));
         assert_eq!(
             sb.hole_at(una),
             Some(Hole {
@@ -885,11 +886,7 @@ mod test {
         let mut sb = SackScoreboard::default();
         let (una, nxt) = (seq(0), seq(100));
         let bad_span = (10u32).wrapping_add(0x8000_0001);
-        assert!(!sb.update(
-            una,
-            nxt,
-            &[Some((10, 10)), Some((10, bad_span)), None]
-        ));
+        assert!(!sb.update(una, nxt, &[Some((10, 10)), Some((10, bad_span)), None]));
         assert_eq!(
             sb.hole_at(una),
             Some(Hole {
@@ -909,11 +906,7 @@ mod test {
         let mut sb = SackScoreboard::default();
         let una = TcpSeqNumber(0xFFFF_FF00u32 as i32);
         let nxt = TcpSeqNumber(0x0000_0200u32 as i32);
-        assert!(sb.update(
-            una,
-            nxt,
-            &[Some((0xFFFF_FF00, 0x0000_0100)), None, None]
-        ));
+        assert!(sb.update(una, nxt, &[Some((0xFFFF_FF00, 0x0000_0100)), None, None]));
         assert_eq!(sb.hole_at(una), None);
         assert_eq!(
             sb.hole_at(seq(0x100)),
@@ -956,11 +949,7 @@ mod test {
         assert!(three.is_lost(seq(0), 1000));
 
         let mut two = SackScoreboard::default();
-        assert!(two.update(
-            seq(0),
-            seq(100),
-            &[sack(10, 11), sack(20, 21), None]
-        ));
+        assert!(two.update(seq(0), seq(100), &[sack(10, 11), sack(20, 21), None]));
         assert!(!two.is_lost(seq(0), 1000));
     }
 
@@ -974,16 +963,8 @@ mod test {
         let mut sb = SackScoreboard::default();
         let (una, nxt) = (seq(0), seq(100));
         assert!(sb.update(una, nxt, &[sack(5, 6), sack(7, 8), sack(9, 10)]));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(11, 12), sack(13, 14), sack(15, 16)]
-        ));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(17, 18), sack(19, 20), sack(21, 22)]
-        ));
+        assert!(sb.update(una, nxt, &[sack(11, 12), sack(13, 14), sack(15, 16)]));
+        assert!(sb.update(una, nxt, &[sack(17, 18), sack(19, 20), sack(21, 22)]));
         let u = sb.unknown_above().expect("overflow sets unknown_above");
         sb.check_invariants(una, nxt);
 
@@ -1007,11 +988,7 @@ mod test {
         // given two lost holes, when a segment is marked retransmitted, then
         // S2 <= HighRxt is skipped; S2 >= high_sacked is skipped (rule 1.a/1.b).
         let mut sb = SackScoreboard::default();
-        assert!(sb.update(
-            seq(0),
-            seq(60),
-            &[sack(10, 20), sack(30, 40), None]
-        ));
+        assert!(sb.update(seq(0), seq(60), &[sack(10, 20), sack(30, 40), None]));
         assert_eq!(sb.high_sacked(), Some(seq(40)));
         assert_eq!(sb.next_seg(4), Some((seq(0), 4)));
         sb.mark_retransmitted(seq(0), 4);
@@ -1060,11 +1037,7 @@ mod test {
         // high_rxt advances to seq + len (taking the max) and suppresses
         // already-retransmitted candidates.
         let mut sb = SackScoreboard::default();
-        assert!(sb.update(
-            seq(0),
-            seq(100),
-            &[sack(2, 10), sack(20, 90), None]
-        ));
+        assert!(sb.update(seq(0), seq(100), &[sack(2, 10), sack(20, 90), None]));
         assert_eq!(sb.next_seg(1), Some((seq(0), 1)));
         sb.mark_retransmitted(seq(0), 3);
         assert_eq!(sb.next_seg(1), Some((seq(10), 1)));
@@ -1142,21 +1115,9 @@ mod test {
         let mut sb = SackScoreboard::default();
         let (una, nxt) = (seq(0), seq(100));
         assert!(sb.update(una, nxt, &[sack(5, 6), sack(7, 8), sack(9, 10)]));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(11, 12), sack(13, 14), sack(15, 16)]
-        ));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(17, 18), sack(19, 20), sack(21, 22)]
-        ));
-        assert!(sb.update(
-            una,
-            nxt,
-            &[sack(23, 24), sack(25, 26), sack(27, 28)]
-        ));
+        assert!(sb.update(una, nxt, &[sack(11, 12), sack(13, 14), sack(15, 16)]));
+        assert!(sb.update(una, nxt, &[sack(17, 18), sack(19, 20), sack(21, 22)]));
+        assert!(sb.update(una, nxt, &[sack(23, 24), sack(25, 26), sack(27, 28)]));
         assert_eq!(sb.unknown_above(), Some(seq(19)));
         assert_eq!(sb.high_sacked(), Some(seq(18)));
         assert_eq!(
@@ -1232,11 +1193,7 @@ mod test {
         let una = TcpSeqNumber(0xFFFF_FF00u32 as i32);
         let nxt = TcpSeqNumber(0x0000_0100u32 as i32);
         assert!(una < nxt);
-        assert!(sb.update(
-            una,
-            nxt,
-            &[Some((0xFFFF_FFC0, 0x0000_0040)), None, None]
-        ));
+        assert!(sb.update(una, nxt, &[Some((0xFFFF_FFC0, 0x0000_0040)), None, None]));
         assert_eq!(
             sb.hole_at(una),
             Some(Hole {
