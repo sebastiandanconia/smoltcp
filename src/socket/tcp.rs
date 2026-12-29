@@ -792,7 +792,7 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        let last_win_adjusted = last_win.saturating_sub(next_ack - last_ack);
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -939,6 +939,11 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.pending_fast_retransmit = false;
+        self.rto_retransmit = None;
+        self.sack_retransmit = None;
+        self.sack_scoreboard.clear();
+        self.rto_cursor = self.local_seq_no;
 
         #[cfg(feature = "async")]
         {
@@ -1076,6 +1081,7 @@ impl<'a> Socket<'a> {
         let seq = Self::random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
+        self.rto_cursor = seq;
         Ok(())
     }
 
@@ -1268,7 +1274,10 @@ impl<'a> Socket<'a> {
 
             // if remote win is zero and we go from having no data to some data pending to
             // send, start the zero window probe timer.
-            if self.remote_win_len == 0 && self.timer.is_idle() {
+            if self.remote_win_len == 0
+                && self.timer.is_idle()
+                && self.remote_last_seq == self.local_seq_no
+            {
                 let delay = self.rtte.retransmission_timeout();
                 tcp_trace!("starting zero-window-probe timer for t+{}", delay);
 
@@ -1932,6 +1941,11 @@ impl<'a> Socket<'a> {
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
+                self.pending_fast_retransmit = false;
+                self.rto_retransmit = None;
+                self.sack_retransmit = None;
+                self.sack_scoreboard.clear();
+                self.rto_cursor = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
@@ -2178,6 +2192,40 @@ impl<'a> Socket<'a> {
             }
         }
 
+        // Cumulative-ACK bookkeeping for recovery state.
+        if self.rto_cursor < self.local_seq_no {
+            self.rto_cursor = self.local_seq_no;
+        }
+        let mut dropped_pending = false;
+        if let Some((seq, _)) = self.rto_retransmit
+            && seq < self.local_seq_no
+        {
+            self.rto_retransmit = None;
+            dropped_pending = true;
+        }
+        if let Some((seq, _)) = self.sack_retransmit
+            && seq < self.local_seq_no
+        {
+            self.sack_retransmit = None;
+            dropped_pending = true;
+        }
+        if dropped_pending && self.flight_size() > 0 && self.timer.is_idle() {
+            self.timer
+                .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+        }
+        if let Some(u) = self.sack_scoreboard.unknown_above()
+            && self.local_seq_no >= u
+        {
+            self.sack_scoreboard.clear_unknown_above();
+        }
+        if self.sack_scoreboard.in_recovery()
+            && let Some(point) = self.sack_scoreboard.recovery_point()
+            && self.local_seq_no >= point
+        {
+            self.sack_scoreboard.exit_recovery();
+        }
+        self.sack_scoreboard.release_if_elapsed(self.local_seq_no);
+
         // update last remote tsval
         if let Some(timestamp) = repr.timestamp {
             self.last_remote_tsval = timestamp.tsval;
@@ -2206,6 +2254,7 @@ impl<'a> Socket<'a> {
         if self.remote_win_len == 0
             && !self.tx_buffer.is_empty()
             && (self.timer.is_idle() || ack_len > 0)
+            && self.flight_size() == 0
         {
             let delay = self.rtte.retransmission_timeout();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
@@ -2213,7 +2262,35 @@ impl<'a> Socket<'a> {
         }
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
+            if self.flight_size() > 0 {
+                let options_len = if self.tsval_generator.is_some() { 12 } else { 0 };
+                let smss = self.effective_mss(cx, options_len);
+                let fin_outstanding = matches!(
+                    self.state,
+                    State::FinWait1 | State::Closing | State::LastAck
+                ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len() + 1;
+                let selection = sack::select_rto_segment(
+                    self.local_seq_no,
+                    self.remote_last_seq,
+                    self.rto_cursor,
+                    &self.sack_scoreboard,
+                    smss,
+                    self.tx_buffer.len(),
+                    fin_outstanding,
+                );
+                match selection {
+                    Some(segment) => {
+                        self.rto_retransmit = Some(segment);
+                        self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    }
+                    None => {
+                        self.timer
+                            .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                    }
+                }
+            } else {
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            }
         }
 
         let payload_len = payload.len();
@@ -2336,8 +2413,9 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
-        // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        // Recovery emits must always send, even if later congestion checks
+        // would disallow them.
+        if self.recovery_pending() {
             return true;
         }
 
@@ -2512,7 +2590,8 @@ impl<'a> Socket<'a> {
             self.set_state(State::Closed);
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
-                // If a retransmit timer expired, we should resend data starting at the last ACK.
+                // A retransmit timer expired: retransmit one segment selected by
+                // the forward RTO cursor, never rewinding the send frontier.
                 net_debug!("retransmitting after rto");
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
@@ -2521,15 +2600,40 @@ impl<'a> Socket<'a> {
                     .inner_mut()
                     .on_rto(cx.now(), in_flight);
 
-                // Rewind "last sequence number sent", as if we never
-                // had sent them. This will cause all data in the queue
-                // to be sent again.
-                self.remote_last_seq = self.local_seq_no;
+                // RFC 6675: terminate any recovery phase and retain RecoveryPoint.
+                self.sack_scoreboard.terminate_on_rto(self.remote_last_seq);
+                // RFC 2018: ignore prior SACK knowledge on RTO.
+                self.sack_scoreboard.clear_sack_knowledge();
+                self.sack_retransmit = None;
 
-                // Inform RTTE, so that it can can handle RTO backoff
+                if matches!(self.state, State::SynSent | State::SynReceived) {
+                    // A SYN or SYN|ACK occupies one sequence number before any
+                    // data; re-drive it through the recovery emit gate.
+                    self.rto_retransmit = Some((self.local_seq_no, 0));
+                } else if !(self.remote_win_len == 0 && !self.tx_buffer.is_empty()) {
+                    let options_len = if self.tsval_generator.is_some() { 12 } else { 0 };
+                    let smss = self.effective_mss(cx, options_len);
+                    let fin_outstanding = matches!(
+                        self.state,
+                        State::FinWait1 | State::Closing | State::LastAck
+                    ) && self.remote_last_seq
+                        == self.local_seq_no + self.tx_buffer.len() + 1;
+                    self.rto_retransmit = sack::select_rto_segment(
+                        self.local_seq_no,
+                        self.remote_last_seq,
+                        self.rto_cursor,
+                        &self.sack_scoreboard,
+                        smss,
+                        self.tx_buffer.len(),
+                        fin_outstanding,
+                    );
+                }
+
+                // Inform RTTE, so that it can handle RTO backoff
                 self.rtte.on_rto();
             } else {
-                // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
+                // If a fast retransmit timer expired, we should resend only the
+                // earliest unacknowledged segment.
                 net_debug!("retransmitting for fast-retransmit");
 
                 // Inform the congestion controller that we're doing a fast retransmit and should enter the fast recovery state
@@ -2541,11 +2645,23 @@ impl<'a> Socket<'a> {
                 self.pending_fast_retransmit = true;
             }
 
-            // Clear the `should_retransmit` state. If we can't retransmit right
-            // now for whatever reason (like zero window), this avoids an
-            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
-            // can't actually do anything.
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
+            // Sole owner of the timer for both retransmit branches. This runs
+            // before the send decision so the post-emit RTO restart can fire.
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                self.timer.set_for_zero_window_probe(
+                    cx.now(),
+                    self.rtte.retransmission_timeout(),
+                );
+            } else if self.recovery_pending() {
+                // A recovery emit is owed; idle so the post-emit RTO restart fires.
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            } else if self.flight_size() > 0 {
+                // Time-based: poll_at is Time, never Now.
+                self.timer
+                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+            } else {
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            }
 
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
@@ -2615,6 +2731,13 @@ impl<'a> Socket<'a> {
 
         let mut is_zero_window_probe = false;
 
+        #[derive(Clone, Copy)]
+        enum PendingEmit {
+            Rto(TcpSeqNumber),
+            Sack(TcpSeqNumber),
+        }
+        let mut recovery_emit: Option<PendingEmit> = None;
+
         #[cfg_attr(
             not(feature = "segmentation-offload"),
             expect(
@@ -2670,13 +2793,24 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
+                let offset = if let Some((seq, len)) = self.rto_retransmit {
+                    let offset = seq - self.local_seq_no;
+                    let size = len.min(self.tx_buffer.len().saturating_sub(offset));
+                    repr.seq_number = seq;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    recovery_emit = Some(PendingEmit::Rto(seq));
+                    offset
+                } else if let Some((seq, len)) = self.sack_retransmit {
+                    let offset = seq - self.local_seq_no;
+                    let size = len.min(self.tx_buffer.len().saturating_sub(offset));
+                    repr.seq_number = seq;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    recovery_emit = Some(PendingEmit::Sack(seq));
+                    offset
+                } else if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
-
-                    self.pending_fast_retransmit = false;
-
                     0
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
@@ -2826,8 +2960,27 @@ impl<'a> Socket<'a> {
         // Bailing out if the packet isn't placed in the device buffer allows us
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
+        let emitted_len = repr.payload.len();
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+
+        // Clear pending recovery latches only after a successful emit.
+        self.pending_fast_retransmit = false;
+        self.rto_retransmit = None;
+        self.sack_retransmit = None;
+        match recovery_emit {
+            Some(PendingEmit::Rto(seq)) => {
+                let mut cursor = seq + emitted_len;
+                if cursor >= self.remote_last_seq {
+                    cursor = self.local_seq_no;
+                }
+                self.rto_cursor = cursor;
+            }
+            Some(PendingEmit::Sack(seq)) => {
+                self.sack_scoreboard.mark_retransmitted(seq, emitted_len);
+            }
+            None => {}
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -6903,7 +7056,11 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + 6 + 6),
             ..SEND_TEMPL
         }); // acknowledgement of both segments
-        recv!(s, time 3010, Ok(TcpRepr {
+        // Only one segment is retransmitted per RTO; after the partial ACK the
+        // remaining unacknowledged tail waits for the next RTO at 3005 + 2000.
+        recv_nothing!(s, time 3010);
+        recv_nothing!(s, time 5004);
+        recv!(s, time 5005, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1 + 6 + 6,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"ABCDEF"[..],
