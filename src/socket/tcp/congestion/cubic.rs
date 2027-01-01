@@ -11,6 +11,12 @@ const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 
 const DEFAULT_MSS: usize = 1024;
 
+/// RFC 6928 §2 initial congestion window: `min(10 * MSS, max(2 * MSS, 14600))`.
+#[inline]
+fn initial_cwnd(mss: usize) -> usize {
+    (10 * mss).min(14_600usize.max(2 * mss))
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cubic {
@@ -23,6 +29,7 @@ pub struct Cubic {
     w_est: f64,        // RFC 9438 §4.3 reno-friendly window, integrated per ACK
     cwnd_prior: usize, // cwnd at the most recent congestion event; gates α_cubic
 
+    initial_window_active: bool,
     recovery_start: Option<Instant>,
     in_fast_recovery: bool,
     // Set on RTO, cleared when new data is ACKed. While set, further RTOs
@@ -37,16 +44,18 @@ pub struct Cubic {
 
 impl Cubic {
     pub fn new() -> Cubic {
+        let iw = initial_cwnd(DEFAULT_MSS);
         let mut cubic = Cubic {
-            w_max: DEFAULT_MSS * 2,
-            cwnd: DEFAULT_MSS * 2,
+            w_max: iw,
+            cwnd: iw,
             mss: DEFAULT_MSS,
             rwnd: 64 * DEFAULT_MSS,
             ssthresh: usize::MAX,
             k: 0.0,
-            w_est: (DEFAULT_MSS * 2) as f64,
-            cwnd_prior: DEFAULT_MSS * 2,
+            w_est: iw as f64,
+            cwnd_prior: iw,
 
+            initial_window_active: true,
             recovery_start: None,
             in_fast_recovery: false,
             in_rto_recovery: false,
@@ -96,6 +105,7 @@ impl Controller for Cubic {
             return;
         }
 
+        self.initial_window_active = false;
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
 
@@ -196,6 +206,7 @@ impl Controller for Cubic {
     }
 
     fn on_loss(&mut self, now: Instant, in_flight: usize) {
+        self.initial_window_active = false;
         self.idle_start = None;
         self.ca_rem = 0.0;
         // Only cut window size on first entrance to fast recovery.
@@ -226,6 +237,7 @@ impl Controller for Cubic {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.initial_window_active = false;
         self.ca_rem = 0.0;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
@@ -246,6 +258,13 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        if self.initial_window_active {
+            let iw = initial_cwnd(mss);
+            self.cwnd = iw;
+            self.w_max = iw;
+            self.w_est = iw as f64;
+            self.cwnd_prior = iw;
+        }
         self.recompute_k();
     }
 

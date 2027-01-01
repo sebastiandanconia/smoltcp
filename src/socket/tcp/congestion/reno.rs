@@ -4,6 +4,12 @@ use super::Controller;
 
 const DEFAULT_MSS: usize = 1024;
 
+/// RFC 6928 §2 initial congestion window: `min(10 * MSS, max(2 * MSS, 14600))`.
+#[inline]
+fn initial_cwnd(mss: usize) -> usize {
+    (10 * mss).min(14_600usize.max(2 * mss))
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Reno {
@@ -12,6 +18,7 @@ pub struct Reno {
     ssthresh: usize,
     rwnd: usize,
 
+    initial_window_active: bool,
     in_fast_recovery: bool,
     // Set on RTO, cleared when new data is ACKed. While set, further RTOs
     // are retransmissions of the same segment and must not reduce ssthresh
@@ -26,10 +33,11 @@ pub struct Reno {
 impl Reno {
     pub fn new() -> Self {
         Reno {
-            cwnd: DEFAULT_MSS * 2,
+            cwnd: initial_cwnd(DEFAULT_MSS),
             mss: DEFAULT_MSS,
             ssthresh: usize::MAX,
             rwnd: 64 * DEFAULT_MSS,
+            initial_window_active: true,
             in_fast_recovery: false,
             in_rto_recovery: false,
             ca_rem: 0,
@@ -51,6 +59,7 @@ impl Controller for Reno {
             return;
         }
 
+        self.initial_window_active = false;
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
 
@@ -89,6 +98,7 @@ impl Controller for Reno {
     }
 
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
+        self.initial_window_active = false;
         self.ca_rem = 0;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
@@ -100,6 +110,7 @@ impl Controller for Reno {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.initial_window_active = false;
         self.ca_rem = 0;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
@@ -118,6 +129,9 @@ impl Controller for Reno {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        if self.initial_window_active {
+            self.cwnd = initial_cwnd(mss);
+        }
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
