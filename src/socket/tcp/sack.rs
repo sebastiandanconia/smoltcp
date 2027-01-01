@@ -37,6 +37,8 @@ pub(super) struct SackScoreboard {
     recovery_point: Option<TcpSeqNumber>,
     /// RFC 6675 recovery-phase latch.
     recovery_active: bool,
+    /// True once congestion control has been notified (`on_loss`) for the current recovery episode.
+    loss_signaled: bool,
 }
 
 impl Default for SackScoreboard {
@@ -48,6 +50,7 @@ impl Default for SackScoreboard {
             high_rxt: None,
             recovery_point: None,
             recovery_active: false,
+            loss_signaled: false,
         }
     }
 }
@@ -311,34 +314,69 @@ impl SackScoreboard {
         runs >= DUP_THRESH || sacked_octets > (DUP_THRESH - 1) * smss
     }
 
-    /// RFC 6675 `NextSeg()` rule (1) only.
+    /// RFC 6675 `NextSeg()` rule (1), advancing through multi-MSS holes.
     ///
-    /// Candidates are the starts of retained holes. A candidate S2 is offered
-    /// only when `S2 > high_rxt` (when `high_rxt` is `Some`), `S2 < high_sacked`,
-    /// when `unknown_above` is `Some(u)`, `S2 < u`, and `is_lost(S2, smss)`.
+    /// For each retained hole `[h.start, h.end)`, the first un-retransmitted
+    /// octet is `cand = max(h.start, high_rxt)` (since `high_rxt` is exclusive).
+    /// Offered when `cand < h.end`, `cand < high_sacked`, below `unknown_above`,
+    /// and `is_lost(cand, smss)`.
     pub(super) fn next_seg(&self, smss: usize) -> Option<(TcpSeqNumber, usize)> {
         let high_sacked = self.high_sacked?;
         for slot in self.holes.iter() {
             let Some(h) = *slot else { break };
-            if let Some(high_rxt) = self.high_rxt
-                && h.start <= high_rxt
-            {
+            let cand = match self.high_rxt {
+                Some(high_rxt) if high_rxt > h.start => high_rxt,
+                _ => h.start,
+            };
+            if cand >= h.end {
                 continue;
             }
-            if h.start >= high_sacked {
+            if cand >= high_sacked {
                 continue;
             }
             if let Some(u) = self.unknown_above
-                && h.start >= u
+                && cand >= u
             {
                 continue;
             }
-            if self.is_lost(h.start, smss) {
-                let len = smss.min(h.end - h.start);
-                return Some((h.start, len));
+            if self.is_lost(cand, smss) {
+                let len = smss.min(h.end - cand);
+                return Some((cand, len));
             }
         }
         None
+    }
+
+    /// Total octets in `[snd_una, snd_nxt)` proven SACKed by the retained holes
+    /// (for RFC 6675 `pipe` accounting: `pipe = flight_size - sacked_octets`).
+    pub(super) fn sacked_octets(&self, snd_una: TcpSeqNumber, snd_nxt: TcpSeqNumber) -> usize {
+        let Some(ceiling) = self.high_sacked else {
+            return 0;
+        };
+        let end = ceiling.min(snd_nxt);
+        if snd_una >= end {
+            return 0;
+        }
+        let mut cursor = snd_una;
+        let mut sacked = 0usize;
+        for slot in self.holes.iter() {
+            let Some(h) = *slot else { break };
+            let hs = h.start.max(snd_una);
+            let he = h.end.min(end);
+            if hs >= he {
+                continue;
+            }
+            if cursor < hs {
+                sacked += hs - cursor;
+            }
+            if cursor < he {
+                cursor = he;
+            }
+        }
+        if cursor < end {
+            sacked += end - cursor;
+        }
+        sacked
     }
 
     /// Record a retransmitted segment; advances `high_rxt` to `seq + len`.
@@ -355,6 +393,18 @@ impl SackScoreboard {
         self.recovery_point = Some(recovery_point);
         self.recovery_active = true;
         self.high_rxt = None;
+        self.loss_signaled = false;
+    }
+
+    /// Returns `true` exactly once per SACK recovery episode so congestion
+    /// control halves `cwnd`/`ssthresh` once rather than on every repair segment.
+    pub(super) fn take_loss_signal(&mut self) -> bool {
+        if self.loss_signaled {
+            false
+        } else {
+            self.loss_signaled = true;
+            true
+        }
     }
 
     /// Leave the recovery phase and clear `recovery_point`.
@@ -362,6 +412,7 @@ impl SackScoreboard {
         self.recovery_active = false;
         self.recovery_point = None;
         self.high_rxt = None;
+        self.loss_signaled = false;
     }
 
     /// True while an RFC 6675 recovery phase is active.
@@ -400,6 +451,7 @@ impl SackScoreboard {
         self.recovery_point = Some(snd_nxt);
         self.recovery_active = false;
         self.high_rxt = None;
+        self.loss_signaled = false;
     }
 
     /// Return the first unsacked octet at or after `from`, bounded by `limit`.
@@ -985,15 +1037,24 @@ mod test {
 
     #[test]
     fn next_seg_respects_high_rxt_and_high_sacked() {
-        // given two lost holes, when a segment is marked retransmitted, then
-        // S2 <= HighRxt is skipped; S2 >= high_sacked is skipped (rule 1.a/1.b).
+        // given two multi-MSS lost holes, when segments are marked retransmitted,
+        // next_seg advances through every MSS of each hole using exclusive high_rxt
+        // and stops once reaching high_sacked (RFC 6675 rule 1).
         let mut sb = SackScoreboard::default();
         assert!(sb.update(seq(0), seq(60), &[sack(10, 20), sack(30, 40), None]));
         assert_eq!(sb.high_sacked(), Some(seq(40)));
         assert_eq!(sb.next_seg(4), Some((seq(0), 4)));
         sb.mark_retransmitted(seq(0), 4);
+        assert_eq!(sb.next_seg(4), Some((seq(4), 4)));
+        sb.mark_retransmitted(seq(4), 4);
+        assert_eq!(sb.next_seg(4), Some((seq(8), 2)));
+        sb.mark_retransmitted(seq(8), 2);
         assert_eq!(sb.next_seg(4), Some((seq(20), 4)));
         sb.mark_retransmitted(seq(20), 4);
+        assert_eq!(sb.next_seg(4), Some((seq(24), 4)));
+        sb.mark_retransmitted(seq(24), 4);
+        assert_eq!(sb.next_seg(4), Some((seq(28), 2)));
+        sb.mark_retransmitted(seq(28), 2);
         assert_eq!(sb.next_seg(4), None);
     }
 
@@ -1041,7 +1102,11 @@ mod test {
         assert_eq!(sb.next_seg(1), Some((seq(0), 1)));
         sb.mark_retransmitted(seq(0), 3);
         assert_eq!(sb.next_seg(1), Some((seq(10), 1)));
+        // Hole [10, 20) still has [15, 20) left after marking [10, 15).
         sb.mark_retransmitted(seq(10), 5);
+        assert_eq!(sb.next_seg(1), Some((seq(15), 1)));
+        // Mark the rest of [15, 20); now nothing lost remains below high_sacked.
+        sb.mark_retransmitted(seq(15), 5);
         assert_eq!(sb.next_seg(1), None);
         // A lower high_rxt write must not move the marker backwards.
         sb.mark_retransmitted(seq(5), 2);

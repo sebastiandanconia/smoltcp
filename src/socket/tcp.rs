@@ -532,6 +532,13 @@ pub struct Socket<'a> {
     rto_retransmit: Option<(TcpSeqNumber, usize)>,
     /// Pending one-segment RFC 6675 retransmit (seq, len).
     sack_retransmit: Option<(TcpSeqNumber, usize)>,
+    /// True after an RTO until cumulative ACKs reach the pre-RTO frontier
+    /// (enables ACK-clocked slow-start repair without rewinding `remote_last_seq`).
+    rto_recovery_active: bool,
+    /// Octets re-emitted since the most recent RTO and not yet cumulatively ACKed.
+    rto_in_flight: usize,
+    /// Remaining ACK-clocked slow-start budget for post-RTO cursor segments (0 on RTO itself).
+    rto_emit_budget: usize,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -627,6 +634,9 @@ impl<'a> Socket<'a> {
             rto_cursor: TcpSeqNumber::default(),
             rto_retransmit: None,
             sack_retransmit: None,
+            rto_recovery_active: false,
+            rto_in_flight: 0,
+            rto_emit_budget: 0,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -942,6 +952,9 @@ impl<'a> Socket<'a> {
         self.pending_fast_retransmit = false;
         self.rto_retransmit = None;
         self.sack_retransmit = None;
+        self.rto_recovery_active = false;
+        self.rto_in_flight = 0;
+        self.rto_emit_budget = 0;
         self.sack_scoreboard.clear();
         self.rto_cursor = self.local_seq_no;
 
@@ -1421,10 +1434,14 @@ impl<'a> Socket<'a> {
     }
 
     fn cwnd_remaining(&self) -> usize {
+        let sacked = self
+            .sack_scoreboard
+            .sacked_octets(self.local_seq_no, self.remote_last_seq);
+        let pipe = self.flight_size().saturating_sub(sacked);
         self.congestion_controller
             .inner()
             .window()
-            .saturating_sub(self.flight_size())
+            .saturating_sub(pipe)
     }
 
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
@@ -1944,6 +1961,9 @@ impl<'a> Socket<'a> {
                 self.pending_fast_retransmit = false;
                 self.rto_retransmit = None;
                 self.sack_retransmit = None;
+                self.rto_recovery_active = false;
+                self.rto_in_flight = 0;
+                self.rto_emit_budget = 0;
                 self.sack_scoreboard.clear();
                 self.rto_cursor = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
@@ -2148,13 +2168,17 @@ impl<'a> Socket<'a> {
                         net_debug!("started fast retransmit");
                     }
 
-                    // Notify of duplicate ACK
-                    let in_flight = self.flight_size();
-                    self.congestion_controller.inner_mut().on_dup_ack(
-                        cx.now(),
-                        self.remote_mss,
-                        in_flight,
-                    );
+                    // Notify of duplicate ACK unless RFC 6675 SACK recovery is active
+                    // (where cwnd_remaining already subtracts sacked_octets via pipe;
+                    // also inflating cwnd via on_dup_ack would double-count SACKed segments).
+                    if !self.sack_scoreboard.in_recovery() {
+                        let in_flight = self.flight_size();
+                        self.congestion_controller.inner_mut().on_dup_ack(
+                            cx.now(),
+                            self.remote_mss,
+                            in_flight,
+                        );
+                    }
                 }
 
                 // No duplicate ACK means we reset the duplicate ACK count
@@ -2166,15 +2190,25 @@ impl<'a> Socket<'a> {
                     }
                     self.local_rx_last_ack = Some(ack_number);
 
-                    // Notify of fresh ACK
+                    // Notify of fresh ACK. During RFC 6675 SACK recovery, a partial ACK
+                    // (ack_number < recovery_point) must not deflate Reno/Cubic fast
+                    // recovery prematurely, otherwise subsequent next_seg() repairs would
+                    // re-trigger on_loss() and halve ssthresh multiple times in one episode.
                     self.rtte.on_ack(cx.now(), ack_number);
-                    let new_flight_size = self.flight_size().saturating_sub(ack_len);
-                    self.congestion_controller.inner_mut().on_ack(
-                        cx.now(),
-                        ack_len,
-                        new_flight_size,
-                        &self.rtte,
-                    );
+                    let partial_in_sack_recovery = self.sack_scoreboard.in_recovery()
+                        && self
+                            .sack_scoreboard
+                            .recovery_point()
+                            .is_some_and(|rp| ack_number < rp);
+                    if !partial_in_sack_recovery {
+                        let new_flight_size = self.flight_size().saturating_sub(ack_len);
+                        self.congestion_controller.inner_mut().on_ack(
+                            cx.now(),
+                            ack_len,
+                            new_flight_size,
+                            &self.rtte,
+                        );
+                    }
                 }
             };
 
@@ -2193,6 +2227,9 @@ impl<'a> Socket<'a> {
         }
 
         // Cumulative-ACK bookkeeping for recovery state.
+        if ack_len > 0 {
+            self.rto_in_flight = self.rto_in_flight.saturating_sub(ack_len);
+        }
         if self.rto_cursor < self.local_seq_no {
             self.rto_cursor = self.local_seq_no;
         }
@@ -2225,6 +2262,14 @@ impl<'a> Socket<'a> {
             self.sack_scoreboard.exit_recovery();
         }
         self.sack_scoreboard.release_if_elapsed(self.local_seq_no);
+        if self.rto_recovery_active
+            && (self.flight_size() == 0
+                || self.sack_scoreboard.may_enter_recovery(self.local_seq_no))
+        {
+            self.rto_recovery_active = false;
+            self.rto_in_flight = 0;
+            self.rto_emit_budget = 0;
+        }
 
         // update last remote tsval
         if let Some(timestamp) = repr.timestamp {
@@ -2323,7 +2368,7 @@ impl<'a> Socket<'a> {
         {
             self.sack_scoreboard.enter_recovery(self.remote_last_seq);
             self.timer.set_for_fast_retransmit();
-        } else if new_sack
+        } else if (new_sack || ack_len > 0)
             && self.sack_scoreboard.in_recovery()
             && self
                 .sack_scoreboard
@@ -2331,6 +2376,46 @@ impl<'a> Socket<'a> {
                 .is_some()
         {
             self.timer.set_for_fast_retransmit();
+        } else if self.rto_recovery_active
+            && ack_len > 0
+            && self.rto_retransmit.is_none()
+            && !self.sack_scoreboard.in_recovery()
+            && self.remote_win_len != 0
+            && self.flight_size() > 0
+            && self.rto_cursor < self.remote_last_seq
+        {
+            // ACK-clocked slow-start repair after an RTO: advance rto_cursor
+            // within the post-RTO cwnd budget without rewinding remote_last_seq.
+            // Without SACK knowledge, only repair at snd_una (1 SMSS per progress ACK
+            // for NoControl, or cwnd-bounded up to 2 SMSS per ACK for Reno/Cubic) to
+            // avoid speculative duplicate bursts when later segments were already received.
+            let smss = self.effective_mss(cx, options_len);
+            let cwnd = self.congestion_controller.inner().window();
+            let per_ack_cap = if cwnd == usize::MAX {
+                smss
+            } else {
+                cwnd.min(smss.saturating_mul(2))
+            };
+            let avail = per_ack_cap.saturating_sub(self.rto_in_flight);
+            if avail > 0 && (self.sack_scoreboard.high_sacked().is_some() || self.rto_cursor == self.local_seq_no) {
+                let fin_outstanding = matches!(
+                    self.state,
+                    State::FinWait1 | State::Closing | State::LastAck
+                ) && self.remote_last_seq
+                    == self.local_seq_no + self.tx_buffer.len() + 1;
+                self.rto_retransmit = sack::select_rto_segment(
+                    self.local_seq_no,
+                    self.remote_last_seq,
+                    self.rto_cursor,
+                    &self.sack_scoreboard,
+                    smss,
+                    self.tx_buffer.len(),
+                    fin_outstanding,
+                );
+                if self.rto_retransmit.is_some() {
+                    self.rto_emit_budget = avail;
+                }
+            }
         }
 
         let payload_len = payload.len();
@@ -2646,6 +2731,9 @@ impl<'a> Socket<'a> {
                 // RFC 2018: ignore prior SACK knowledge on RTO.
                 self.sack_scoreboard.clear_sack_knowledge();
                 self.sack_retransmit = None;
+                self.rto_recovery_active = false;
+                self.rto_in_flight = 0;
+                self.rto_emit_budget = 0;
 
                 if matches!(self.state, State::SynSent | State::SynReceived) {
                     // A SYN or SYN|ACK occupies one sequence number before any
@@ -2681,13 +2769,14 @@ impl<'a> Socket<'a> {
                 // earliest unacknowledged segment.
                 net_debug!("retransmitting for fast-retransmit");
 
-                // Inform the congestion controller that we're doing a fast retransmit and should enter the fast recovery state
                 let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_loss(cx.now(), in_flight);
-
                 if self.sack_scoreboard.in_recovery() {
+                    // RFC 6675 §5: signal congestion loss to CC once per recovery episode.
+                    if self.sack_scoreboard.take_loss_signal() {
+                        self.congestion_controller
+                            .inner_mut()
+                            .on_loss(cx.now(), in_flight);
+                    }
                     let options_len = if self.tsval_generator.is_some() {
                         12
                     } else {
@@ -2696,6 +2785,9 @@ impl<'a> Socket<'a> {
                     let smss = self.effective_mss(cx, options_len);
                     self.sack_retransmit = self.sack_scoreboard.next_seg(smss);
                 } else {
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(cx.now(), in_flight);
                     self.pending_fast_retransmit = true;
                 }
             }
@@ -3023,14 +3115,66 @@ impl<'a> Socket<'a> {
         self.sack_retransmit = None;
         match recovery_emit {
             Some(PendingEmit::Rto(seq)) => {
+                if emitted_len > 0 {
+                    self.rto_recovery_active = true;
+                }
+                self.rto_in_flight = self.rto_in_flight.saturating_add(emitted_len);
+                self.rto_emit_budget = self.rto_emit_budget.saturating_sub(emitted_len);
                 let mut cursor = seq + emitted_len;
                 if cursor >= self.remote_last_seq {
                     cursor = self.local_seq_no;
+                    self.rto_recovery_active = false;
+                    self.rto_emit_budget = 0;
                 }
                 self.rto_cursor = cursor;
+                // Continue ACK-clocked slow-start burst only while post-ACK budget remains.
+                if self.rto_recovery_active
+                    && self.rto_emit_budget > 0
+                    && emitted_len > 0
+                    && self.remote_win_len != 0
+                    && self.rto_cursor < self.remote_last_seq
+                {
+                    let options_len = if self.tsval_generator.is_some() {
+                        12
+                    } else {
+                        0
+                    };
+                    let smss = self.effective_mss(cx, options_len);
+                    let fin_outstanding = matches!(
+                        self.state,
+                        State::FinWait1 | State::Closing | State::LastAck
+                    ) && self.remote_last_seq
+                        == self.local_seq_no + self.tx_buffer.len() + 1;
+                    self.rto_retransmit = sack::select_rto_segment(
+                        self.local_seq_no,
+                        self.remote_last_seq,
+                        self.rto_cursor,
+                        &self.sack_scoreboard,
+                        smss,
+                        self.tx_buffer.len(),
+                        fin_outstanding,
+                    );
+                }
             }
             Some(PendingEmit::Sack(seq)) => {
                 self.sack_scoreboard.mark_retransmitted(seq, emitted_len);
+                // If responsive CC has pipe < cwnd and more lost segments remain in
+                // this SACK recovery episode, queue the next repair segment up to cwnd
+                // (RFC 6675 §5). For NoControl (cwnd == usize::MAX), stay ACK-clocked
+                // (1 repair per ACK) so lossy links do not burst duplicates.
+                let cwnd = self.congestion_controller.inner().window();
+                if self.sack_scoreboard.in_recovery()
+                    && cwnd != usize::MAX
+                    && self.cwnd_remaining() > 0
+                {
+                    let options_len = if self.tsval_generator.is_some() {
+                        12
+                    } else {
+                        0
+                    };
+                    let smss = self.effective_mss(cx, options_len);
+                    self.sack_retransmit = self.sack_scoreboard.next_seg(smss);
+                }
             }
             None => {}
         }
@@ -7109,16 +7253,22 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + 6 + 6),
             ..SEND_TEMPL
         }); // acknowledgement of both segments
-        // Only one segment is retransmitted per RTO; after the partial ACK the
-        // remaining unacknowledged tail waits for the next RTO at 3005 + 2000.
-        recv_nothing!(s, time 3010);
+        // ACK-clocked post-RTO slow-start repair immediately retransmits the
+        // remaining unacknowledged tail upon the t=3005 partial ACK instead of
+        // waiting 2 seconds for another RTO.
+        recv!(s, time 3010, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ABCDEF"[..],
+            ..RECV_TEMPL
+        }));
         recv_nothing!(s, time 5004);
         recv!(s, time 5005, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1 + 6 + 6,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
-        })); // retransmission of only unacknowledged data
+        })); // subsequent RTO if the repair segment is also lost
     }
 
     #[test]
