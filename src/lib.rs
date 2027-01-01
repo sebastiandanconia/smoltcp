@@ -181,6 +181,8 @@ pub mod config {
 pub mod iface;
 
 pub mod phy;
+#[cfg(feature = "sched")]
+pub mod sched;
 #[cfg(feature = "socket")]
 pub mod socket;
 pub mod storage;
