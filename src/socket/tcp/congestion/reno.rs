@@ -17,6 +17,10 @@ pub struct Reno {
     // are retransmissions of the same segment and must not reduce ssthresh
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
+    // RFC 3465 Appropriate Byte Counting remainder accumulator (numerator mod cwnd)
+    // so CA grows by exactly 1 MSS per cwnd bytes ACKed regardless of ACK coalescing
+    // or ACK splitting.
+    ca_rem: u64,
 }
 
 impl Reno {
@@ -28,6 +32,7 @@ impl Reno {
             rwnd: 64 * DEFAULT_MSS,
             in_fast_recovery: false,
             in_rto_recovery: false,
+            ca_rem: 0,
         }
     }
 }
@@ -53,15 +58,25 @@ impl Controller for Reno {
         if self.in_fast_recovery {
             self.in_fast_recovery = false;
             self.cwnd = self.ssthresh;
+            self.ca_rem = 0;
             return;
         }
 
         let inc = if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
-            len.min(self.mss)
+            // RFC 3465 §2.2 Appropriate Byte Counting in slow start (L = 2 * SMSS):
+            // preserves exponential growth under delayed/coalesced ACKs while
+            // bounding burstiness and defeating ACK-division attacks.
+            len.min(self.mss.saturating_mul(2))
         } else {
-            // Congestion avoidance: increase by ~1 MSS per RTT.
-            (self.mss * self.mss / self.cwnd).max(1)
+            // RFC 3465 §2.1 Appropriate Byte Counting in congestion avoidance:
+            // credit proportional to actual bytes ACKed (`len * mss / cwnd`) with
+            // exact remainder carry so coalesced ACKs are never under-counted.
+            let cwnd = self.cwnd.max(1) as u64;
+            let num = (len as u64)
+                .saturating_mul(self.mss as u64)
+                .saturating_add(self.ca_rem);
+            self.ca_rem = num % cwnd;
+            (num / cwnd) as usize
         };
 
         self.cwnd = self.cwnd.saturating_add(inc).min(self.rwnd).max(self.mss);
@@ -74,6 +89,7 @@ impl Controller for Reno {
     }
 
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
+        self.ca_rem = 0;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
             self.ssthresh = (in_flight >> 1).max(2 * self.mss);
@@ -84,6 +100,7 @@ impl Controller for Reno {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.ca_rem = 0;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -211,13 +228,13 @@ mod test {
         assert_eq!(reno.ssthresh, inflight / 2);
         assert_eq!(reno.window(), MSS);
 
-        // slow start grows by at most the MSS per ack
+        // RFC 3465 §2.2 ABC: slow start grows by at most L = 2 * MSS per ACK
         let initial_cwnd = reno.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = reno.window();
             let now = Instant::from_millis(i);
-            ack(&mut reno, MSS * 2, now);
-            assert_eq!(reno.window(), initial_cwnd + MSS);
+            ack(&mut reno, MSS * 4, now);
+            assert_eq!(reno.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(reno.window(), initial_cwnd + MSS * 10);
 

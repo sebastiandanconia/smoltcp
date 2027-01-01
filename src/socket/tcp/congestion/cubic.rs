@@ -30,6 +30,9 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    // Fractional byte accumulator for CUBIC CA increments (eliminates truncation to 0
+    // near W_max and credits coalesced ACKs proportionally to bytes ACKed).
+    ca_rem: f64,
 }
 
 impl Cubic {
@@ -48,6 +51,7 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            ca_rem: 0.0,
         };
         cubic.recompute_k();
         cubic
@@ -78,8 +82,6 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
-
         self.absorb_idle(now);
 
         if in_flight == 0 {
@@ -102,16 +104,23 @@ impl Controller for Cubic {
             self.in_fast_recovery = false;
             self.cwnd = self.ssthresh;
             self.w_est = self.cwnd as f64;
+            self.ca_rem = 0.0;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // RFC 3465 §2.2 Appropriate Byte Counting in slow start (L = 2 * SMSS).
+            let ss_inc = len.min(self.mss.saturating_mul(2));
             self.cwnd = self
                 .cwnd
-                .saturating_add(segment)
+                .saturating_add(ss_inc)
                 .min(self.rwnd)
                 .max(self.mss);
             return;
         }
+
+        // RFC 3465 / RFC 9438 byte-counted ACK credit in congestion avoidance:
+        // credit actual bytes acknowledged (bounded by cwnd) rather than clamping
+        // coalesced ACKs to 1 MSS.
+        let acked = len.min(self.cwnd);
 
         // ca: RFC 9438 §4.2 and §4.3: Calculate W_cubic and W_est. Use whichever grows faster.
         let recovery_start = match self.recovery_start {
@@ -147,7 +156,7 @@ impl Controller for Cubic {
                 ALPHA_CUBIC
             };
 
-            self.w_est += alpha * self.mss as f64 * segment as f64 / self.cwnd as f64;
+            self.w_est += alpha * self.mss as f64 * acked as f64 / self.cwnd as f64;
             self.w_est
         };
 
@@ -167,9 +176,12 @@ impl Controller for Cubic {
             raw.min(1.5 * self.cwnd as f64) // clamp to avoid increasing faster than slow-start would
         };
 
-        // TODO: clamps to 0 on small w_cubic_target (i.e. close to plateau)
-        // add additional counter (linux `cwnd_cnt`?) to track "lost" bytes
-        let increment = (w_cubic_target as usize).saturating_sub(self.cwnd) * segment / self.cwnd;
+        let delta = (w_cubic_target as usize).saturating_sub(self.cwnd) as f64
+            * (acked as f64)
+            / (self.cwnd as f64)
+            + self.ca_rem;
+        let increment = delta as usize;
+        self.ca_rem = delta - increment as f64;
         self.cwnd = (self.cwnd + increment).min(self.rwnd).max(self.mss);
     }
 
@@ -185,6 +197,7 @@ impl Controller for Cubic {
 
     fn on_loss(&mut self, now: Instant, in_flight: usize) {
         self.idle_start = None;
+        self.ca_rem = 0.0;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
             // RFC 9438 §4.3: remember the cwnd at this congestion event so W_est can
@@ -213,6 +226,7 @@ impl Controller for Cubic {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.ca_rem = 0.0;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -480,13 +494,13 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // RFC 3465 §2.2 ABC: slow start grows by at most L = 2 * MSS per ACK
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
-            ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            ack(&mut cubic, MSS * 4, now);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
 
